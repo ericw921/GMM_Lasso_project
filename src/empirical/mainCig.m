@@ -1,0 +1,256 @@
+clear 
+clc
+
+%% Data Loading
+mData = xlsread('birthweight.xlsx');
+mData = mData(~any(isnan(mData), 2), :);
+% Birthweight dataset variable index (from Wooldridge's "bwght")
+% [faminc, cigtax, cigprice, bwght, fatheduc, motheduc, parity, male, white, cigs, lbwght, bwghtlbs, packs, lfaminc]
+%    1       2        3        4       5         6        7      8      9     10     11       12       13      14
+
+cigs = mData(:,10);
+bwghtlb = mData(:,12); 
+faminc = mData(:,1);    
+mothedu = mData(:,6); 
+fathedu = mData(:,5);
+cigtax = mData(:,2);
+male = mData(:,8);  
+white = mData(:,9);
+parity = mData(:,7);
+
+n = size(mData,1);  %sample size
+
+%% 2. Generate independent variables and IVs
+xlist = [parity,white,male];
+x = [ones(n,1),cigs,xlist];
+z1 = [faminc,mothedu,fathedu,cigtax];
+y = bwghtlb;
+[z2,basis,idx_b] = generate_bspline_tensor(z1(:,1:3),3,3);%max(round(n^(1/5)),3));
+m_b = size(z2,2);
+z = [z2,cigtax,ones(n,1),xlist];
+m = size(z,2);
+sample = [y,x,z];
+xsize = size(x,2)-1;
+%Define moment functions
+moment_func = @objIVMoment;
+%Set parameter bounds
+bounds = [-2,2;-0.1*ones(xsize,1),0.1*ones(xsize,1)];
+%Determine Grid No.
+mesh = 200;
+%tau1
+mo = size(z,2); %number of moments
+c = 1.5;gamma = 1/log(n^2);
+tau1 = 1.5*sqrt(log(c*mo/gamma)/n);
+%Initial Estimation of return of schooling
+[delta_ini] = Luo_preli_estimate(sample,moment_func,bounds,tau1,mesh,2);
+%% 7. Luo 2025
+
+mo1 = size(z,2); %number of moments
+p = 0.05;t = 1.5*sqrt(n*log(2*mo1/p))/n;
+sample1 = [y,x,z];
+option=optimset('TolCon',0.000001,'TolFun',0.000001);
+%option = optimoptions('fminunc', 'Algorithm', 'trust-region', 'SpecifyObjectiveGradient', true); 
+[moments,gradm,sgradm] = unpackMoments(delta_ini,sample1,moment_func);
+%c_moments = moments - kron(mean(moments),ones(n,1));
+c_moments = moments;
+%vc = c_moments'*c_moments;
+vc = c_moments'*c_moments;
+[lambdaL,gamma] = mselection(moments,vc,gradm,sgradm,t); 
+% Lasso estimation
+ lassoobj = @(theta)lasso(lambdaL,theta,sample1,moment_func);
+ [delta_luo_L,j3] = fminunc(lassoobj,delta_ini,option);
+ w_L = lambdaL*lambdaL';
+ [lmoments,lgradm,lsgradm] = unpackMoments(delta_luo_L,sample1,moment_func);
+ sdlassogmm = sqrt(diag(corevc(lmoments,lsgradm,w_L,0,1)));
+ vc_L = lmoments'*lmoments;
+ %moment selection
+ lambda_s = sum(lambdaL.^2,2);
+ a = find(lambda_s); a1 = length(a);
+ idx_l = ~(lambda_s(1:m_b,:)==0);
+ idx = [idx_b,idx_l];
+ %post-LASSO
+ pgmmobj = @(theta)postlassogmm(theta,sample1,a,vc_L,moment_func);
+ [delta_luo_PL,j0] = fminunc(pgmmobj,delta_ini,option);
+[pmoments1,gradm,sgradm]=unpackMoments(delta_luo_PL,sample1,moment_func);
+pmoments = pmoments1(:,a);sgradms = sgradm(:,a,:);w_PL=pinv(vc(a,a));
+sdpgmm = sqrt(diag(corevc(pmoments,sgradms,w_PL,0,1)));
+% %  
+  %% 2-stage-gmm
+    % 1st-stage/EW-gmm
+s1 = mo1; 
+w=eye(s1);
+x0 = pinv(x'*z*pinv(z'*z)*z'*x)*x'*z*pinv(z'*z)*z'*log(y);
+% x0 = bounds(:,1) + (bounds(:,2) - bounds(:,1)) .* rand(size(bounds,1), 1);
+% options = optimset('Display', 'iter', 'MaxFunEvals', 10000);
+% x1 = fminsearch(gmm1obj,x0,options);
+gmm1obj=@(beta)gmmobj(beta,sample1,w);
+[gmm1,j0] = fminunc(gmm1obj,x0,option);
+[moments1,gradm1,sgradm2]=unpackMoments(gmm1,sample1,moment_func);
+[sdgmm1]=sqrt(diag(corevc(moments1,sgradm2,w,0,2)));
+
+
+%variance-covariance matrix estimation
+   c_moments = moments1;
+   vc_1 = c_moments'*c_moments;
+   w1 = pinv(vc_1); 
+%2nd stage
+gmm2obj=@(beta)gmmobj(beta,sample1,w1);
+[gmm2,j1] = fminunc(gmm2obj,gmm1,option);
+[moments2,gradm2,sgradm2]=unpackMoments(gmm2,sample1,moment_func);
+[sdgmm2] = sqrt(diag(corevc(moments2,sgradm2,w1,0,2)));
+
+%% Poisson ML
+
+[poissonML, sdML,~] = poisson_ml(y,x);
+
+%% Generate Table
+
+% 1. Prepare Data (Using values from the image as an example)
+% Rows: CIGARETTES, PARITY, WHITE, MALE, CONSTANT
+% Columns: ML, IV-GMM, Lasso, Post-Lasso
+
+% Coefficient Matrix
+Coeffs = [
+    poissonML(2),   gmm2(2), delta_luo_L(2), delta_luo_PL(2);  % CIGARETTES
+    poissonML(3),   gmm2(3), delta_luo_L(3), delta_luo_PL(3);  % PARITY
+    poissonML(4),   gmm2(4), delta_luo_L(4), delta_luo_PL(4);  % WHITE
+    poissonML(5),   gmm2(5), delta_luo_L(5), delta_luo_PL(5);  % MALE
+    poissonML(1),   gmm2(1), delta_luo_L(1), delta_luo_PL(1)   % CONSTANT
+];
+
+% Standard Error Matrix (absolute values)
+sd = [
+     sdML(2), sdgmm2(2), sdlassogmm(2), sdpgmm(2);
+     sdML(3), sdgmm2(3), sdlassogmm(3), sdpgmm(3);
+     sdML(4), sdgmm2(4), sdlassogmm(4), sdpgmm(4);
+     sdML(5), sdgmm2(5), sdlassogmm(5), sdpgmm(5);
+     sdML(1), sdgmm2(1), sdlassogmm(1), sdpgmm(1)
+];
+
+% Variable Names
+VarNames = {'CIGARETTES', 'PARITY', 'WHITE', 'MALE', 'CONSTANT'};
+
+% Bottom Statistics (J-test)
+% J_stat = 3.85;
+% p_val = 0.27;
+% df = 3;
+sci_thres = 1e-2;% Values smaller than this will be converted
+sci_prec = 4;    % Decimal places for scientific notation (e.g., 1.23)
+% 2. Generate LaTeX Table Code
+fileName = 'Table2_Birthweight.tex';
+fid = fopen(fileName, 'w');
+
+% --- Table Header Setup ---
+fprintf(fid, '%% Table generated by MATLAB\n');
+fprintf(fid, '\\begin{table}[htbp]\n');
+fprintf(fid, '\\centering\n');
+fprintf(fid, '\\caption{Mullahy BIRTHWEIGHT MODEL ESTIMATES}\n');
+% Define column format: Left-aligned (var names) + 4 Centered (values)
+fprintf(fid, '\\begin{tabular}{lcccc}\n');
+fprintf(fid, '\\hline\\hline\n'); % Double horizontal line
+
+% --- Complex Header Structure ---
+fprintf(fid, ' & \\multicolumn{4}{c}{Estimation Method} \\\\\n');
+fprintf(fid, '\\cline{2-5}\n'); % Partial horizontal line
+fprintf(fid, ' & ML & IV-GMM\\textsuperscript{a} & Lasso & Post Lasso \\\\\n');
+%fprintf(fid, 'Variable & $y$ & $y$ & $y$ & $\\y$ \\\\\n');
+fprintf(fid, '(1) & (2) & (3) & (4) & (5) \\\\\n');
+fprintf(fid, '\\hline\n'); % Mid horizontal line
+
+% --- Loop to write coefficients and t-stats ---
+[nVars, nModels] = size(Coeffs);
+
+for i = 1:nVars
+    % 1. Write variable name and coefficients
+    fprintf(fid, '\\textit{%s}', VarNames{i}); % Italicize variable name
+    for j = 1:nModels
+        % Note: CONSTANT values are larger, keep 2 decimals; others keep 4
+        if i == nVars 
+            fprintf(fid, ' & %.4f', Coeffs(i,j));
+        else
+            fprintf(fid, ' & %.4f', Coeffs(i,j));
+        end
+    end
+    fprintf(fid, ' \\\\\n'); % New line
+    
+    % 2. Write standard error (in parentheses)
+    fprintf(fid, ' '); % Leave first column empty
+    for j = 1:nModels
+        val = sd(i,j);
+        if abs(val)<sci_thres && abs(val)>0
+           rawStr = sprintf(['%0.', num2str(sci_prec), 'e'], val); 
+           parts = strsplit(rawStr, 'e');
+           base = parts{1};
+           exponent = str2double(parts{2}); % Removes leading zeros
+           texStr = sprintf('$%s \\times 10^{%d}$', base, exponent);
+           fprintf(fid, ' & %s', texStr);
+            
+        else
+            fprintf(fid, ' & (%.4f)', sd(i,j));
+        end
+    end
+    fprintf(fid, ' \\\\\n'); % New line
+    
+    % Add vertical spacing between variable groups (optional)
+    if i < nVars
+        fprintf(fid, '[0.5em] \n'); 
+    end
+end
+
+% --- Moment Selection ---
+ fprintf(fid, '[1em] \n'); % Add spacing
+ fprintf(fid, '\\multicolumn{5}{l}{Selected Moments in Post Lasso: %d/%d \\\\\n', a1,m );%$\\Gamma_N(\\hat{\\alpha}_{\\text{GMM}}) = %.2f$ ($p > %.2f$; d.f. = %d)} \\\\\n', J_stat, p_val, df);
+ fprintf(fid, '\\hline\n'); % Bottom horizontal line
+
+% --- Bottom Statistics ---
+% fprintf(fid, '[1em] \n'); % Add spacing
+% fprintf(fid, '\\multicolumn{5}{l}{GMM $J$-test statistic, $\\Gamma_N(\\hat{\\alpha}_{\\text{GMM}}) = %.2f$ ($p > %.2f$; d.f. = %d)} \\\\\n', J_stat, p_val, df);
+% fprintf(fid, '\\hline\n'); % Bottom horizontal line
+
+% --- Footnotes (Notes) ---
+fprintf(fid, '\\end{tabular}\n');
+
+% Use minipage or parbox to handle long footnote wrapping
+fprintf(fid, '\\vspace{0.5em}\n');
+fprintf(fid, '\\begin{minipage}{0.9\\linewidth}\n');
+fprintf(fid, '\\footnotesize\n');
+fprintf(fid, '\\textit{Notes:} Dependent variable---birthweight (in pounds); number of observations 1191. Asymptotic standard errors are in parentheses.\\\\\n');
+%fprintf(fid, '\\textsuperscript{a} The 2SQML estimates are obtained by fitting a linear reduced-form model for \\textit{CIGARETTES} by OLS and using the predicted value as the included regressor.\n');
+fprintf(fid, '\\end{minipage}\n');
+
+fprintf(fid, '\\end{table}\n');
+fclose(fid);
+
+fprintf('LaTeX file generated: %s\n', fileName);
+
+% 3. Display plain text preview in Command Window
+fprintf('\n--- Plain Text Table Preview ---\n');
+fprintf('%-12s %10s %10s %10s %10s\n', 'Variable', 'ML', 'IV-GMM', 'GMM Lasso', 'Post Lasso');
+fprintf('------------------------------------------------------------\n');
+for i = 1:nVars
+    fprintf('%-12s ', VarNames{i});
+    for j = 1:nModels
+        if i==nVars
+             fprintf('%10.2f ', Coeffs(i,j));
+        else
+             fprintf('%10.4f ', Coeffs(i,j));
+        end
+    end
+    fprintf('\n');
+    fprintf('%-12s ', ' ');
+    for j = 1:nModels
+        fprintf('(%9.5f) ', sd(i,j));
+    end
+    fprintf('\n\n');
+end
+%fprintf('GMM J-test statistic = %.2f\n', J_stat);
+
+%% Plot Selected B-spline
+plotVoxelSpline(idx);
+plotSliceView(idx);
+%% Save
+
+filename = sprintf('empiricalCig.mat');
+%save(filename);
+load handel
+sound(y,Fs)

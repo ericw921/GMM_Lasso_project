@@ -1,0 +1,9 @@
+#！/bin/bash
+#SBATCH -N 1
+#SBATCH -n 36
+#SBATCH --job-name=Matlab_Sim
+#SBATCH --output=matlab_sim_output_%j.txt
+
+cd /share/user/202299000181/wang
+
+/opt/MATLAB/R2014b/bin/matlab - nodesktop < par_simulation.m
