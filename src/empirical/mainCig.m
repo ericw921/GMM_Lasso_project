@@ -9,6 +9,7 @@ mData = mData(~any(isnan(mData), 2), :);
 %    1       2        3        4       5         6        7      8      9     10     11       12       13      14
 
 
+
 cigs = mData(:,10);
 bwghtlb = mData(:,12); 
 faminc = mData(:,1);    
